@@ -3,6 +3,7 @@ use std::env;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket, SocketAddr};
 use std::time::{Instant, Duration};
+use std::thread;
 
 use pnet::datalink::{self, NetworkInterface, Config, DataLinkSender};
 use pnet::datalink::Channel::Ethernet;
@@ -54,70 +55,83 @@ fn main() {
     println!("source_mac\t=\t{source_mac}");
     println!("source_ip\t=\t{source_ip}");
 
-    let network_octets = &source_ip.octets();
+    let network_octets = source_ip.octets();
 
     const RATE_LIMIT_MS: u64 = 25;
-    for host in 1..=254u8 {
-        // @Incomplete @Hack
-        // During the experiments, it turned out that access points and routers may have a rate limit on broadcast requests.
-        // To bypass this, we sleep for 25 milliseconds. And even that doesn’t always help.
-        // In some runs, we get all the clients; in others, only the access point.
-        // We need to figure this out a bit later.
 
-        let ip = Ipv4Addr::new(network_octets[0], network_octets[1], network_octets[2], host);
-        println!("sending to {ip}...");
-        send_arp(&mut tx, &ip, &source_ip, &source_mac);
-        std::thread::sleep(Duration::from_millis(RATE_LIMIT_MS));
-    }
+    let thread_send = thread::spawn(move || {
+        for host in 1..=254u8 {
+            // @Incomplete @Hack
+            // During the experiments, it turned out that access points and routers may have a rate limit on broadcast requests.
+            // To bypass this, we sleep for 25 milliseconds. And even that doesn’t always help.
+            // In some runs, we get all the clients; in others, only the access point.
+            // We need to figure this out a bit later.
+
+            let ip = Ipv4Addr::new(network_octets[0], network_octets[1], network_octets[2], host);
+            println!("sending to {ip}...");
+            send_arp(&mut tx, &ip, &source_ip, &source_mac);
+            std::thread::sleep(Duration::from_millis(RATE_LIMIT_MS));
+        }
+    });
 
     // @Hack
     // The gateway does not necessarily have to be located at .1. It is better to obtain it from the OS routing table.
     let router_ip = Ipv4Addr::new(network_octets[0], network_octets[1], network_octets[2], 1);
-    let mut alive_hosts: Vec<Ipv4Addr> = Vec::new();
-    alive_hosts.push(router_ip);
 
     // @Incomplete
     // If responses from devices arrive too quickly, we will lose them, because
     // packet processing occurs ONLY after sending requests to all 254 devices.
     // In the future, we will need to run the response reading in a separate thread.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        match rx.next() {
-            Ok(packet) => {
-                let Some(ethernet_packet) = EthernetPacket::new(packet) else { continue; };
-                if ethernet_packet.get_ethertype() != EtherTypes::Arp { continue; }
+    let thread_receive = thread::spawn(move || {
+        let mut alive_hosts = Vec::new();
+        alive_hosts.push(router_ip);
 
-                let Some(arp_packet) = ArpPacket::new(ethernet_packet.payload()) else { continue; };
-                if arp_packet.get_target_proto_addr() != source_ip { continue; }
+        let deadline = Instant::now() + Duration::from_secs(5);
 
-                let client_ip = arp_packet.get_sender_proto_addr();
-                let client_mac = arp_packet.get_sender_hw_addr();
-                println!("sender\t=\t{}\t: {}", client_ip, client_mac);
+        while Instant::now() < deadline {
+            match rx.next() {
+                Ok(packet) => {
+                    let Some(ethernet_packet) = EthernetPacket::new(packet) else { continue; };
+                    if ethernet_packet.get_ethertype() != EtherTypes::Arp { continue; }
 
-                alive_hosts.push(client_ip);
-            },
-            Err(err) if err.kind() == ErrorKind::TimedOut => continue,
-            Err(err) => {
-                eprintln!("ERROR: cannot read packet: {err}");
-                break;
+                    let Some(arp_packet) = ArpPacket::new(ethernet_packet.payload()) else { continue; };
+                    if arp_packet.get_target_proto_addr() != source_ip { continue; }
+
+                    let client_ip = arp_packet.get_sender_proto_addr();
+                    let client_mac = arp_packet.get_sender_hw_addr();
+                    println!("sender\t=\t{}\t: {}", client_ip, client_mac);
+
+                    alive_hosts.push(client_ip);
+                }
+
+                Err(err) if err.kind() == ErrorKind::TimedOut => continue,
+                Err(err) => {
+                    eprintln!("ERROR: cannot read packet: {err}");
+                    break;
+                }
             }
         }
-    }
+
+        alive_hosts
+    });
+
+    thread_send.join().unwrap();
+    let alive_hosts = thread_receive.join().unwrap();
 
     let mut clients_and_hostnames: HashMap<Ipv4Addr, String> = HashMap::new();
-    for client_ip in &alive_hosts {
-        let hostname = match get_client_hostname(client_ip, &router_ip) {
+    for client_ip in alive_hosts {
+        let hostname = match get_client_hostname(&client_ip, &router_ip) {
             Ok(hostname) => hostname,
             Err(err) => {
                 eprintln!("ERROR: cannot get hostname for client {client_ip}: {err}");
                 continue;
             }
         };
-        clients_and_hostnames.insert(*client_ip, hostname);
+        clients_and_hostnames.insert(client_ip, hostname);
     }
 
     for (client, hostname) in &clients_and_hostnames {
-        println!("{client}: {hostname}");
+        println!("{client}:\t{hostname}");
     }
 }
 
